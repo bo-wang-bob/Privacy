@@ -35,6 +35,7 @@ from privacy_attacks.code_poison import (
     generate_membership_encoding_samples,
 )
 from privacy_defenses.risk_synthesis import RiskSynthesis
+from privacy_defenses.ggeur_adapter import GGEURAdapter
 from privacy_defenses.cofedmid import CoFedMID
 from privacy_defenses.www_dp import WWWPrivacy, risk_regularization_weights
 from privacy_defenses.www_diagnostics import WWWGradientRecorder
@@ -55,6 +56,8 @@ from privacy_defenses.www_validation import (
 
 SUPPORTED_DEFENSES = {
     "risk_synthesis",
+    "ggeur",
+    "ggeur_cofed",
     "none",
     "perturb",
     "sparse",
@@ -355,13 +358,17 @@ class DefenseController:
             if self.name == "www" else None
         )
         self.synthesis = RiskSynthesis(self.config, self.seed) if self.name == "risk_synthesis" else None
+        self.ggeur = (
+            GGEURAdapter(self.config, self.seed)
+            if self.name in {"ggeur", "ggeur_cofed"} else None
+        )
         self.www_gradient_recorder = None
         self.cofedmid = (
             CoFedMID(
                 self.config, self.total_users, self.num_classes,
                 self.total_rounds, self.seed,
             )
-            if self.name == "cofedmid" else None
+            if self.name in {"cofedmid", "ggeur_cofed"} else None
         )
         self.steps = defaultdict(int)
         self.batch_metrics = defaultdict(float)
@@ -610,12 +617,12 @@ class DefenseController:
         code_poison: bool = False,
         privacy_probe: bool = False,
     ) -> None:
-        if privacy_probe and self.name in {"cofedmid", "www", "risk_synthesis"}:
+        if privacy_probe and self.name in {"cofedmid", "www", "risk_synthesis", "ggeur", "ggeur_cofed"}:
             raise ValueError(f"{self.name} does not support isolated active client probes.")
         model.to(self.device)
         model.train()
         parameters = _trainable_parameters(model)
-        if self.name in {"none", "cofedmid", "record_dp", "local_client_dp", "www", "risk_synthesis"}:
+        if self.name in {"none", "cofedmid", "record_dp", "local_client_dp", "www", "risk_synthesis", "ggeur", "ggeur_cofed"}:
             optimizer_name = str(
                 self.method_config.get("client_optimizer", "sgd")
             ).lower()
@@ -653,6 +660,8 @@ class DefenseController:
             )
         if self.synthesis is not None:
             self._synthesis_training(user, model, optimizer, round_index, code_poison)
+        elif self.name in {"ggeur", "ggeur_cofed"}:
+            self._ggeur_training(user, model, optimizer, round_index, code_poison)
         elif self.name == "www" and not privacy_probe:
             self._www_training(
                 user, model, optimizer, round_index, code_poison
@@ -719,6 +728,94 @@ class DefenseController:
             self.synthesis.record_optimized_batch(user.id)
             self.steps[user.id] += 1
             self._record("synthesis_ce_loss", float(loss.detach()))
+
+    def _ggeur_training(self, user, model, optimizer, round_index, code_poison):
+        if code_poison:
+            raise ValueError("ggeur does not support active code-poison probes.")
+        if self.ggeur is None:
+            raise RuntimeError("ggeur adapter was not constructed.")
+        references = None
+        if self.ggeur.requires_risk:
+            references = self._www_pending_states.pop(user.id, None)
+        for images, labels, local_indices in user.iter_www_local_batches():
+            images = images.to(self.device)
+            labels = labels.to(self.device)
+            optimizer.zero_grad(set_to_none=True)
+            original_views = (
+                1 if self.ggeur.replacement_policy == "augment" else 0
+            )
+            total_views = original_views + self.ggeur.views_per_record
+            if total_views <= 0:
+                raise ValueError("ggeur needs at least one training view.")
+            original_loss = None
+            if original_views:
+                original_logits = model(images)
+                original_loss_tensor = F.cross_entropy(original_logits, labels)
+                if not torch.isfinite(original_loss_tensor):
+                    raise ValueError("Non-finite ggeur original loss.")
+                (original_loss_tensor / total_views).backward()
+                original_loss = float(original_loss_tensor.detach())
+            risk = None
+            if self.ggeur.requires_risk:
+                if references is not None:
+                    with measure_stage(self, "train.ggeur_ranking"):
+                        ranking = rank_loss_differences(
+                            model,
+                            [(images, labels)],
+                            references[0],
+                            references[1],
+                            user.get_parameters(),
+                            self.device,
+                            local_indices,
+                        )
+                    source_round = (
+                        int(user.www_source_round)
+                        if user.www_source_round is not None
+                        else -1
+                    )
+                    self._record_www_ranking(
+                        user,
+                        ranking,
+                        round_index,
+                        source_round,
+                        float(user.www_aggregation_weight),
+                    )
+                    risk, _, _ = risk_regularization_weights(
+                        self.ggeur.ranking_scores(ranking.scores),
+                        self.ggeur.risk_tail_fraction,
+                        expected_batch_size=len(labels),
+                        tail_basis="actual_batch",
+                    )
+                else:
+                    risk = torch.zeros(labels.numel(), dtype=torch.float64)
+            generated_losses: list[float] = []
+            for _view in range(self.ggeur.views_per_record):
+                with measure_stage(self, "train.ggeur_generate"):
+                    generated, attention_mask = self.ggeur.generate_view(
+                        model, images, labels, user.id, risk=risk
+                    )
+                with measure_stage(self, "train.ggeur_forward"):
+                    logits = model.forward_word_embeddings(
+                        generated, attention_mask
+                    )
+                    loss = F.cross_entropy(logits, labels)
+                if not torch.isfinite(loss):
+                    raise ValueError("Non-finite ggeur generated loss.")
+                (loss / total_views).backward()
+                generated_losses.append(float(loss.detach()))
+            optimizer.step()
+            self.ggeur.record_optimized_batch(
+                user.id, original_loss, generated_losses
+            )
+            self.steps[user.id] += 1
+            if original_loss is not None:
+                self._record("ggeur_original_ce_loss", original_loss)
+            if generated_losses:
+                self._record(
+                    "ggeur_generated_ce_loss",
+                    sum(generated_losses) / len(generated_losses),
+                )
+            self._record("ggeur_total_views", float(total_views))
 
     def _www_training(
         self,
@@ -805,6 +902,8 @@ class DefenseController:
     def finish_www_gradient_diagnostics(self, status):
         if self.synthesis is not None:
             self.synthesis.close(status)
+        if self.ggeur is not None:
+            self.ggeur.close(status)
         if self.www_gradient_recorder is not None:
             with measure_stage(self, "outputs.write"):
                 self.www_gradient_recorder.close(status)
@@ -1143,7 +1242,10 @@ class DefenseController:
         own_state: dict[str, torch.Tensor] | None = None,
     ) -> None:
         """Build the two WWW references immediately before global overwrite."""
-        if self.name not in {"www", "risk_synthesis"}:
+        if (
+            self.name not in {"www", "risk_synthesis"}
+            and not (self.ggeur is not None and self.ggeur.requires_risk)
+        ):
             return
         own_state = user.get_parameters() if own_state is None else own_state
         weight = float(own_weight)
@@ -1672,7 +1774,7 @@ class DefenseController:
     ) -> None:
         if self.name == "mist":
             self._mist_refinement(users, updated_states, selected_ids, round_index)
-        elif self.name == "cofedmid":
+        elif self.name in {"cofedmid", "ggeur_cofed"}:
             if self.federated_method == "fedsgd":
                 if client_gradients is None or aggregation_weights is None:
                     raise ValueError("CoFedMID FedSGD requires uploaded gradients and actual weights.")
@@ -1787,7 +1889,7 @@ class DefenseController:
         round_index: int = 0,
     ) -> None:
         """Single-client active probes cannot simulate coalition cancellation."""
-        if self.name == "cofedmid":
+        if self.name in {"cofedmid", "ggeur_cofed"}:
             raise ValueError("CoFedMID does not support isolated active client probes.")
 
     def _mist_refinement(
@@ -1929,7 +2031,11 @@ class DefenseController:
         }
         if self.cofedmid is not None:
             summary["cofedmid"] = self.cofedmid.summary()
-            summary["cofedmid"]["implementation"] = f"paper_modules_{self.federated_method}_v1"
+            summary["cofedmid"]["implementation"] = (
+                "cofedmid_upload_perturbation_v1"
+                if self.name == "ggeur_cofed"
+                else f"paper_modules_{self.federated_method}_v1"
+            )
         if self.synthesis is not None:
             summary["risk_synthesis"] = self.synthesis.summary()
             summary["privacy_accounting"] = {
@@ -1939,6 +2045,27 @@ class DefenseController:
                          if summary["risk_synthesis"]["shared_geometry"] else
                          "Empirical local synthesis; no formal DP guarantee."),
                 "class_statistics_shared": summary["risk_synthesis"]["shared_geometry"],
+                "shared_statistics_in_existing_attack_view": False,
+            }
+        if self.ggeur is not None:
+            summary["ggeur"] = self.ggeur.summary()
+            upload_protection = (
+                "cofedmid_upload_perturbation"
+                if self.cofedmid is not None
+                else "none"
+            )
+            summary["privacy_accounting"] = {
+                "formal_dp_enabled": False,
+                "client_upload_is_private": False,
+                "epsilon": None,
+                "delta": None,
+                "note": (
+                    "Empirical GGEUR embedding augmentation with "
+                    f"{upload_protection}; shared class moments have no DP "
+                    "protection and are outside the existing attack views."
+                ),
+                "upload_protection": upload_protection,
+                "class_statistics_shared": True,
                 "shared_statistics_in_existing_attack_view": False,
             }
         if self.name == "www":

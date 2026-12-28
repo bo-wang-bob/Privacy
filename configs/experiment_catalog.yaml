@@ -129,7 +129,7 @@ models:
     default_datasets: *text_datasets
     supported_attacks: *all_attacks
     default_attacks: *all_attacks
-    supported_defenses: [none, www, cofedmid, record_dp, local_client_dp]
+    supported_defenses: [none, www, cofedmid, record_dp, local_client_dp, ggeur, ggeur_cofed]
     default_defenses: [www]
     default_seeds: [42]
 
@@ -213,6 +213,42 @@ defense_overrides:
           views_per_record: 1
           semantic_filter: false
           warmup_rounds: 0
+
+  ggeur:
+    common:
+      defense:
+        name: ggeur
+        ggeur:
+          rank: 32
+          views_per_record: 1
+          eigenvalue_power: 0.5
+          replacement_policy: augment
+          max_length: 128
+
+  ggeur_cofed:
+    common:
+      defense:
+        name: ggeur_cofed
+        ggeur:
+          rank: 32
+          views_per_record: 2
+          eigenvalue_power: 0.5
+          replacement_policy: replace
+          max_length: 128
+          center_source: source
+          mixing_mode: fixed
+          center_mix: 0.0
+          risk_tail_fraction: 1.0
+          risk_score: signed_loss_gap
+        cofedmid_clients: all
+        cofedmid_partition: false
+        cofedmid_compensation: false
+        cofedmid_perturbation: true
+        cofedmid_noise_std: 0.01
+        cofedmid_noise_space: parameter
+        cofedmid_perturb_ratio: 0.2
+        cofedmid_reproducible_noise: false
+        cofedmid_validation_fraction: 0.0
 
   www:
     common:

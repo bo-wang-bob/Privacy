@@ -105,6 +105,7 @@ _FEDMIA_BASELINE_ATTACKS = {
 _UPDATE_ATTACKS = {"gradient_diff", "score_diff", "score_ratio", "fta"}
 _EXACT_BATCH_MEMBERSHIP_ATTACKS = {
     "blackbox_loss",
+    "fedmia_cosine",
     "grad_cosine",
     "gradient_diff",
     "projres",
@@ -3765,6 +3766,54 @@ class MembershipAuditor:
                 observation["gradient_diff_score"] = measurements[
                     "gradient_difference"
                 ]
+        if "fedmia_cosine" in attacks:
+            names = trainable_names(self.model)
+            if not protocol_messages:
+                raise ValueError(
+                    "Exact-batch FedMIA requires the uploaded client updates."
+                )
+            updates = []
+            order = []
+            for cid in sorted(protocol_messages):
+                message = protocol_messages[cid]
+                tensors = message.get("tensors", {})
+                if not set(names).issubset(tensors):
+                    continue
+                kind = message.get("kind")
+                sign = -1.0 if kind in {"model_update", "global_prompt_update"} else 1.0
+                scale = (
+                    1.0 / float(learning_rate)
+                    if kind in {"model_update", "global_prompt_update"}
+                    and learning_rate is not None
+                    else 1.0
+                )
+                updates.append((tensors, sign, scale))
+                order.append(int(cid))
+            if target_id not in order or len(order) < 2:
+                raise ValueError(
+                    "Exact-batch FedMIA requires the target and at least one "
+                    "reference client."
+                )
+            self.model.load_state_dict(observable_base, strict=False)
+            self.model.eval()
+            measurements = self._raw_input_gradient_measurements(
+                self.model,
+                names,
+                updates,
+                need_cosine=True,
+                need_gradient_difference=False,
+                candidate_inputs=inputs,
+                candidate_labels=labels,
+                candidate_inputs_are_features=candidates.get("inputs_are_features", False),
+            )
+            cosines = measurements["cosine"].double()
+            ti = order.index(target_id)
+            mask = torch.ones(len(order), dtype=torch.bool)
+            mask[ti] = False
+            refs = cosines[mask]
+            mu = refs.mean(dim=0)
+            var = ((refs - mu) ** 2).mean(dim=0)
+            observation["fedmia_cosine"] = ((cosines[ti] - mu) / torch.sqrt(var + 1e-12)).unsqueeze(0)
 
         projres_payload = None
         if "projres" in attacks:
@@ -4622,6 +4671,13 @@ class MembershipAuditor:
                 labels=membership.detach().cpu(),
                 sample_indices=torch.arange(membership.numel()),
                 metadata=dict(diagnostics["metadata"]),
+            )
+        elif attack == "fedmia_cosine":
+            result = AttackResult(
+                name="fedmia_cosine",
+                scores=observation["fedmia_cosine"][0].detach().cpu(),
+                labels=membership.detach().cpu(),
+                sample_indices=torch.arange(membership.numel()),
             )
         elif attack in {"blackbox_loss", "grad_cosine"}:
             result = run_fedmia_baseline(

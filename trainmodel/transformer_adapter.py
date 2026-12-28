@@ -6,6 +6,7 @@ from typing import Any
 
 import torch
 from torch import nn
+import torch.nn.functional as F
 from transformers import AutoModel
 
 
@@ -112,6 +113,7 @@ class TransformerAdapterClassifier(nn.Module):
         gradient_checkpointing: bool = False,
         zero_init_up: bool = True,
         device: torch.device = torch.device("cpu"),
+        cls_depth: int = 0,
     ) -> None:
         super().__init__()
         architecture = str(architecture).lower()
@@ -145,7 +147,20 @@ class TransformerAdapterClassifier(nn.Module):
             getattr(self.backbone.config, "initializer_range", 0.02)
         )
         self.hidden_size = hidden_size
-        self._inject_adapters(initializer_std)
+        self.cls_depth = cls_depth
+        if cls_depth == 0:
+            self._inject_adapters(initializer_std)
+        else:
+            if architecture != "bert" or cls_depth not in (1, 12):
+                raise ValueError("CLS mode requires BERT and cls_depth 1 or 12")
+            if cls_depth == 12:
+                if len(self.backbone.encoder.layer) != 12:
+                    raise ValueError("cls_depth=12 requires a 12-block encoder")
+                self._inject_adapters(initializer_std)
+            self.final_adapter = BottleneckAdapter(
+                hidden_size, reduction, activation, initializer_std, zero_init_up
+            )
+            self.num_adapter_layers = cls_depth
         self.classifier_dropout = nn.Dropout(classifier_dropout)
         self.classifier = nn.Linear(hidden_size, num_classes)
         nn.init.normal_(self.classifier.weight, mean=0.0, std=initializer_std)
@@ -174,7 +189,7 @@ class TransformerAdapterClassifier(nn.Module):
             blocks = self.backbone.encoder.layer
         else:
             blocks = self.backbone.h
-        for index, block in enumerate(list(blocks)):
+        for index, block in enumerate(list(blocks)[:-1] if self.cls_depth else list(blocks)):
             blocks[index] = TransformerBlockWithAdapter(
                 base_layer=block,
                 hidden_size=self.hidden_size,
@@ -303,13 +318,23 @@ class TransformerAdapterClassifier(nn.Module):
             )
         return packed_inputs[:, 0].long(), packed_inputs[:, 1].long()
 
+    def _finish_cls(self, x):
+        return self.backbone.pooler(self.final_adapter(x))
+
     def hidden_features(self, packed_inputs: torch.Tensor) -> torch.Tensor:
+        if getattr(self, "cls_depth", 0):
+            return self._finish_cls(self.encode_word_embeddings(packed_inputs)[0])
         input_ids, attention_mask = self.unpack_inputs(packed_inputs)
         outputs = self.backbone(
             input_ids=input_ids.to(self.device),
             attention_mask=attention_mask.to(self.device),
             return_dict=True,
         )
+        return self._hidden_from_outputs(outputs, attention_mask)
+
+    def _hidden_from_outputs(
+        self, outputs, attention_mask: torch.Tensor
+    ) -> torch.Tensor:
         hidden_states = outputs.last_hidden_state
         if self.architecture == "bert":
             # BertForSequenceClassification uses the pretrained pooler rather
@@ -325,6 +350,58 @@ class TransformerAdapterClassifier(nn.Module):
         positions = positions.clamp_min(0)
         rows = torch.arange(hidden_states.shape[0], device=hidden_states.device)
         return hidden_states[rows, positions]
+
+    def encode_word_embeddings(
+        self, packed_inputs: torch.Tensor, max_length: int | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return frozen BERT word embeddings and the matching attention mask.
+
+        The returned embeddings are the direct output of the word embedding
+        matrix (before position/type embeddings and LayerNorm), so passing them
+        as ``inputs_embeds`` keeps the standard BERT input path intact.
+        """
+        input_ids, attention_mask = self.unpack_inputs(packed_inputs)
+        if getattr(self, "cls_depth", 0):
+            outputs = self.backbone(input_ids=input_ids.to(self.device),
+                                    attention_mask=attention_mask.to(self.device),
+                                    return_dict=True)
+            x = outputs.last_hidden_state[:, :1, :]
+            return x, torch.ones_like(attention_mask[:, :1], device=x.device)
+        if max_length is not None:
+            max_length = int(max_length)
+            if max_length <= 0:
+                raise ValueError("max_length must be positive.")
+            if input_ids.shape[1] > max_length:
+                input_ids = input_ids[:, :max_length]
+                attention_mask = attention_mask[:, :max_length]
+            elif input_ids.shape[1] < max_length:
+                padding = max_length - input_ids.shape[1]
+                pad_id = getattr(self.backbone.config, "pad_token_id", 0)
+                pad_id = 0 if pad_id is None else int(pad_id)
+                input_ids = F.pad(input_ids, (0, padding), value=pad_id)
+                attention_mask = F.pad(attention_mask, (0, padding), value=0)
+        input_ids = input_ids.to(self.device)
+        attention_mask = attention_mask.to(self.device)
+        word_embeddings = self.backbone.embeddings.word_embeddings(input_ids)
+        return word_embeddings, attention_mask
+
+    def forward_word_embeddings(
+        self,
+        word_embeddings: torch.Tensor,
+        attention_mask: torch.Tensor,
+    ):
+        """Run the full Adapter model from generated BERT word embeddings."""
+        if getattr(self, "cls_depth", 0):
+            return self.classifier(self.classifier_dropout(self._finish_cls(word_embeddings)))
+        if word_embeddings.ndim != 3:
+            raise ValueError("word_embeddings must have shape [batch, length, hidden].")
+        outputs = self.backbone(
+            inputs_embeds=word_embeddings.to(self.device),
+            attention_mask=attention_mask.to(self.device),
+            return_dict=True,
+        )
+        hidden = self._hidden_from_outputs(outputs, attention_mask)
+        return self.classifier(self.classifier_dropout(hidden))
 
     def forward(
         self,
@@ -421,6 +498,8 @@ class TransformerAdapterClassifier(nn.Module):
                 "ProjRes expected the attacked Adapter to execute exactly once."
             )
         hidden = captured[0]
+        if getattr(self, "cls_depth", 0) and attacked_layer is self.final_adapter.down:
+            return hidden[:, 0], len(packed_inputs)
         _, attention_mask = self.unpack_inputs(packed_inputs)
         attention_mask = attention_mask.to(hidden.device)
         reduction = str(token_reduction).lower()
@@ -605,6 +684,12 @@ class ClientTransformerAdapterClassifier(nn.Module):
 
     def get_audit_representation(self, *args, **kwargs):
         return self._call_shared("get_audit_representation", *args, **kwargs)
+
+    def encode_word_embeddings(self, *args, **kwargs):
+        return self._call_shared("encode_word_embeddings", *args, **kwargs)
+
+    def forward_word_embeddings(self, *args, **kwargs):
+        return self._call_shared("forward_word_embeddings", *args, **kwargs)
 
     def get_audit_key_parameter(self) -> nn.Parameter:
         return self._call_shared("get_audit_key_parameter")

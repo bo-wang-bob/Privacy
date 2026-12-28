@@ -24,6 +24,7 @@ if str(REPOSITORY_ROOT) not in sys.path:
 
 from aggregator.aggregator_builder import build_aggregator
 from privacy_defenses.cofedmid import validate_cofedmid
+from privacy_defenses.ggeur_adapter import validate_ggeur_adapter
 from privacy_defenses.www_dp import validate_www
 from servers.serverbase import ServerBase
 from utils.federated_protocol import resolve_federated_protocol, update_membership_attacks
@@ -312,6 +313,7 @@ def validate_config(config: dict) -> None:
         )
     supported_exact_batch_attacks = {
         "blackbox_loss",
+        "fedmia_cosine",
         "grad_cosine",
         "gradient_diff",
         "projres",
@@ -431,10 +433,21 @@ def validate_config(config: dict) -> None:
     validate_cofedmid(defense, int(config["total_users"]), int(config["sample_users"]))
     validate_www(defense)
     config["defense"] = defense
-    if defense_name not in {"none", "www", "cofedmid", "record_dp", "local_client_dp"}:
+    if defense_name not in {"none", "www", "cofedmid", "record_dp", "local_client_dp", "ggeur", "ggeur_cofed"}:
         raise ValueError(
             "Text PEFT experiments support defense=none, www, cofedmid, record_dp, "
-            "or local_client_dp."
+            "local_client_dp, ggeur, or ggeur_cofed."
+        )
+    validate_ggeur_adapter(
+        defense,
+        model_type=config.get("model_type"),
+        architecture=config.get("architecture"),
+    )
+    if defense_name == "ggeur_cofed":
+        validate_cofedmid(
+            {**defense, "name": "cofedmid"},
+            int(config["total_users"]),
+            int(config["sample_users"]),
         )
     if defense_name == "www":
         if architecture != "bert":
@@ -884,6 +897,7 @@ def main() -> None:
     else:
         adapter = dict(config.get("adapter", {}))
         model = TransformerAdapterClassifier(
+            cls_depth=config.get("cls_depth", 0),
             model_path=resolved_config["model_path"],
             architecture=str(config["architecture"]),
             num_classes=len(data.class_names),

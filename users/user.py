@@ -68,7 +68,7 @@ class UserBase:
         )
         self._www_enabled = (
             str(getattr(self.defense_controller, "name", "none")).lower()
-            in {"www", "risk_synthesis"}
+            in {"www", "risk_synthesis", "ggeur", "ggeur_cofed"}
         )
         self._record_dp_enabled = (
             str(getattr(self.defense_controller, "name", "none")).lower()

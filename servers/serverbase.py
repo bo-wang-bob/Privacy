@@ -312,6 +312,21 @@ class ServerBase:
                 "code_poison": {"enabled": "codepoison" in self.audit_config.get("attacks", [])},
             })
         validate_cofedmid(self.defense_config, total_users, user_per_round)
+        defense_name = str(self.defense_config.get("name", "none")).lower()
+        if defense_name in {"ggeur", "ggeur_cofed"}:
+            from privacy_defenses.ggeur_adapter import validate_ggeur_adapter
+
+            validate_ggeur_adapter(
+                self.defense_config,
+                model_type=getattr(model, "model_type", None),
+                architecture=getattr(model, "architecture", None),
+            )
+        if defense_name == "ggeur_cofed":
+            validate_cofedmid(
+                {**self.defense_config, "name": "cofedmid"},
+                total_users,
+                user_per_round,
+            )
         if self.federated_method == "fedsgd" and str(
             self.defense_config.get("name", "none")
         ).lower() in {
@@ -446,6 +461,12 @@ class ServerBase:
             self.defense.synthesis.timings = self.timings
             with self.timings.measure("setup.synthesis_geometry"):
                 self.defense.synthesis.initialize(self.ctx.users, self.model, self.results_dir)
+        if self.defense.ggeur is not None:
+            self.defense.ggeur.timings = self.timings
+            with self.timings.measure("setup.ggeur_geometry"):
+                self.defense.ggeur.initialize(
+                    self.ctx.users, self.model, self.results_dir
+                )
 
         self.auditor = MembershipAuditor(
             model=model,
@@ -915,7 +936,9 @@ class ServerBase:
                     )
                     if (
                         self.client_gradient_observer is not None
-                        and self.defense.name != "cofedmid"
+                        and self.defense.name not in {
+                            "cofedmid", "ggeur_cofed"
+                        }
                     ):
                         self.client_gradient_observer(
                             round_index=round_index,
@@ -929,7 +952,7 @@ class ServerBase:
                 )
 
             upload_weights = None
-            if self.defense.name == "cofedmid":
+            if self.defense.name in {"cofedmid", "ggeur_cofed"}:
                 counts = (
                     {i: 1 for i in selected_ids}
                     if self.aggregator.aggregation_weighting == "uniform"
@@ -950,7 +973,7 @@ class ServerBase:
                 learning_rate=self.current_learning_rate,
             )
             if (
-                self.defense.name == "cofedmid"
+                self.defense.name in {"cofedmid", "ggeur_cofed"}
                 and self.federated_method == "fedsgd"
                 and self.client_gradient_observer is not None
             ):

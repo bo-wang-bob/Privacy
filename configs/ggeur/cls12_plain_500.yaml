@@ -1,0 +1,90 @@
+model_type: bert_adapter
+architecture: bert
+model_path: ./checkpoints/bert-base-uncased
+dataset_name: cola
+dataset_path: ./data/huggingface/cola
+total_users: 30
+sample_users: 30
+num_global_iters: 500
+batch_size: 16
+eval_batch_size: 32
+learning_rate: 0.01
+learning_rate_decay: 1.0
+learning_rate_decay_interval: 50
+eval_interval: 250
+aggregator: fedsgd
+local_epochs: 1
+aggregation_weighting: uniform
+max_length: 128
+adapter:
+  reduction: 2
+  activation: relu
+  classifier_dropout: 0.0
+  gradient_checkpointing: false
+  zero_init_up: true
+optimization:
+  client_optimizer: sgd
+  momentum: 0.0
+  weight_decay: 0.0
+  max_grad_norm: 0.0
+gpu: 0
+require_cuda: true
+seed: 42
+save_models: false
+results_dir: ./results
+audit:
+  enabled: true
+  strict: true
+  attacks:
+  - blackbox_loss
+  - grad_cosine
+  - gradient_diff
+  - score_diff
+  - score_ratio
+  - fedmia_cosine
+  - projres
+  target_client_id: 0
+  audit_client_ids:
+  - 0
+  candidate_sampling: balanced_global_holdout
+  require_full_target_train_members: true
+  nonmember_to_member_ratio: 1
+  exact_batch_membership_attacks:
+  - blackbox_loss
+  - grad_cosine
+  - gradient_diff
+  - score_diff
+  - score_ratio
+  - fedmia_cosine
+  - projres
+  exact_batch_nonmember_to_member_ratio: 10
+  paper_balanced_evaluation_size: 100
+  audit_batch_size: 16
+  audit_interval: 500
+  attack_audit_intervals:
+    blackbox_loss: 500
+    grad_cosine: 500
+    gradient_diff: 500
+    score_diff: 500
+    score_ratio: 500
+    fedmia_cosine: 500
+    projres: 500
+  score_ratio_damping: 1.0e-06
+  fta_measurement: confidence
+  signal_storage: compact
+  low_fpr_min_nonmembers: 100
+  low_fpr_max_members: 0
+  low_fpr_max_nonmembers: 0
+defense:
+  name: none
+projres:
+  enabled: true
+  evaluation_interval: 500
+  decision_mode: ranking
+  threshold: null
+  attacked_parameter: final_adapter.down.weight
+  max_candidates: 16
+  min_nonmembers: 160
+  max_nonmembers: 160
+  token_reduction: cls
+cls_depth: 12

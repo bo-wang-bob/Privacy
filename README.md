@@ -436,7 +436,8 @@ python scripts/validate_projres_mlp_real.py \
 
 仓库保留更新扰动、稀疏化、Mixup、采样、数据增强、CoFedMID、Prompt-DP、
 MIST、SOFT、HAMP 和 WWW 等实现。当前 CLIP 三模型正式支持 `none`、风险损失防御
-`www` 与 `cofedmid`；BERT Adapter/LoRA 和 GPT2 Adapter 也支持 CoFedMID。
+`www` 与 `cofedmid`；BERT Adapter/LoRA 和 GPT2 Adapter 也支持 CoFedMID；
+BERT Adapter 另支持 GGEUR 迁移版 `ggeur`。
 具体兼容性由 `configs/experiment_catalog.yaml` 维护。
 
 CLIP transformer Adapter/LoRA 的 `risk_synthesis` direct 模式支持 **FedSGD 和 FedAvg**。
@@ -504,6 +505,25 @@ python scripts/run_privacy_experiments.py --models clip_mlp --defenses none,cofe
 其余用于任务评估和审计非成员。预留清单、逐轮统计及样本暴露次数保存在各任务目录。
 六个模型已通过无下载小模型端到端测试；真实数据集上的隐私与效用效果仍需实验测量。
 详细参数和论文适配边界见 [CoFedMID 文档](docs/defenses.md#cofedmid)。
+
+### GGEUR BERT Adapter
+
+BERT Adapter/CoLA 支持 `ggeur`：使用冻结 BERT 的输入 word embedding 作为几何空间，
+服务器按 Ma 等论文 Eq.(4) 聚合逐类全局协方差，客户端用 top-k 全局几何生成 token
+embeddings 后继续训练 Adapter。默认 `rank=32`、每条原始记录生成 1 个视图并保留原视图，
+结果目录包含 `..._bert_adapter_cola_fedsgd_ggeur_...`。另提供 `ggeur_cofed`：
+GGEUR `replace + 2 views` 加 CoFedMID 上传扰动（只启用扰动模块）；当前只支持 BERT Adapter；
+类别统计没有 DP 保护，现有攻击不审计该统计上传。
+
+```bash
+python3 scripts/run_fedllm_adapter.py --config configs/_ggeur500_bert_cola.yaml
+python3 scripts/run_fedllm_adapter.py --config configs/_ggeur1500_bert_cola.yaml
+python3 scripts/run_fedllm_adapter.py --config configs/_ggeur_cofed_500_bert_cola.yaml
+```
+
+CLS 模式可设置 `cls_depth` 为 1 或 12，配置见 `configs/ggeur/`。
+
+实现与论文差异见 [GGEUR Adapter 文档](docs/ggeur_adapter.md)。
 
 原 ICLR 方法已更名为 WWW，当前使用风险控制损失。每个客户端每轮按
 `M_i = loss(theta_-k, z_i) - loss(theta_k, z_i)` 升序排列真实 batch。
